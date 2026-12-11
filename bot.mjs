@@ -1,0 +1,203 @@
+// Headless UI-only bot for 卡店求生錄 / Card Shop Survival. Clicks real buttons only.
+// Usage: node bot.mjs [--runs N] [--speed 60] [--headed] [--csv runs.csv] [--hand-max 900] [--debug]
+import {launch} from './common.mjs';
+import fs from 'fs';
+const A=process.argv.slice(2),arg=(k,d)=>{const i=A.indexOf('--'+k);return i<0?d:(A[i+1]&&!A[i+1].startsWith('--')?A[i+1]:true);};
+const WORKER=arg('worker',false),PAR=+arg('parallel',1),PROFILE=arg('profile',undefined),RUNS=+arg('runs',1),SPEED=String(arg('speed','60')),CSV=arg('csv','runs.csv'),HAND_MAX=+arg('hand-max',1100),DEBUG=!!arg('debug',false);
+const URL='https://survival.vinciworld.xyz/campaign',DAYS=1260;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const TAG=process.env.WTAG?`[w${process.env.WTAG}] `:'';
+const log=(...a)=>console.log(TAG,new Date().toLocaleTimeString('en-GB',{timeZone:'Asia/Taipei'}),...a);
+if(!fs.existsSync(CSV))fs.writeFileSync(CSV,'ts,run,profit,net_worth,saved,events,note\n');
+// regulars' counter-accept chance (face c1..c4 = student, collector, dealer, old collector)
+const ACC={buy:[.1,.65,.3,.4],sell:[.75,.15,.05,.5]};
+const money=s=>{const m=String(s||'').match(/\$([\d,]+(?:\.\d+)?)/);return m?+m[1].replace(/,/g,''):null;};
+
+// Read-only DOM snapshot of the game frame.
+const SNAP=()=>{
+  const vis=e=>e&&e.offsetParent!==null;
+  const q=s=>[...document.querySelectorAll(s)].filter(vis);
+  const txt=document.body.innerText;
+  const left=(txt.match(/餘\s*([\d,]+)\s*個交易日/)||[])[1];
+  const choices=q('[data-choice],[data-customer-reply]').map(b=>({id:b.dataset.choice||b.dataset.customerReply,first:!!b.dataset.customerReply,dis:b.disabled,t:b.innerText.trim()}));
+  const bar=document.querySelector('.deal-bar');
+  const panel=document.querySelector('.deal-panel');
+  const face=document.querySelector('.shop-speaker .speaker-portrait,.visitor-figure');
+  const play=document.querySelector('[data-action=play]');
+  const dlg=document.querySelector('dialog[open]');
+  return {
+    left:left?+left.replace(/,/g,''):null,
+    choices,
+    selling:bar?bar.classList.contains('is-buying'):null, // true = customer sells to us
+    offerProp:document.querySelector('.counter-prop b')?.innerText||null,
+    panel:panel?panel.innerText.replace(/\s+/g,' '):null,
+    face:face?(face.getAttribute('src')||''):null,
+    speaker:document.querySelector('.speaker-name')?.innerText||null,
+    dlgTitle:dlg?dlg.querySelector('h2')?.innerText:null,
+    dlgText:dlg?dlg.innerText.replace(/\s+/g,' ').slice(0,300):null,
+    playOn:play?{dis:play.disabled,pressed:play.getAttribute('aria-pressed')}:null,
+    resume:!!document.querySelector('.shop-resume'),
+    ended:!left&&/卡店結算/.test(txt),endText:txt.slice(0,0),
+    talkNext:!!q('[data-talk-next]').length,
+    btns:q('button,a[href]').map(b=>(b.dataset.action||'')+'|'+b.innerText.trim().replace(/\s+/g,' ').slice(0,30)).filter(s=>s!='|'),
+    head:txt.slice(0,0)
+  };
+};
+
+function decideDeal(s,st){
+  const ids=Object.fromEntries(s.choices.map(c=>[c.id,c]));
+  const ok=id=>ids[id]&&!ids[id].dis;
+  const face=+((s.face||'').match(/c(\d)\.webp/)||[])[1]-1;
+  const ref=money((s.panel||'').match(/參考價\s*\$[\d,.]+/)?.[0]);
+  const price=money(s.offerProp);
+  if(price==null||ref==null||!ids['card-accept']&&!ids['hold'])return null;
+  const r=price/ref,fresh=!!ids['card-counter'];
+  if(s.choices.some(c=>c.first)&&ok('card-accept')){st.kind='first';return 'card-accept';} // day-0 customer: always accept
+  if(s.selling===false){ // customer buys our card (we sell)
+    st.kind='sell';
+    if(!fresh)return ok('card-accept')&&r>=1.0?'card-accept':'hold';
+    const p=ACC.buy[face]??0;
+    if(r<1.0)return (p>=.5&&ok('card-counter'))?'card-counter':'hold'; // only haggle when likely
+    if(p>=.5&&ok('card-counter'))return 'card-counter';
+    return ok('card-accept')?'card-accept':'hold';
+  }
+  // customer sells to us
+  st.kind='buy';
+  if(!fresh)return ok('card-accept')&&r<=1.0?'card-accept':'hold'; // agreed/final price
+  const p=ACC.sell[face]??0;
+  if(p>=.5&&r<=1.0&&ok('card-counter'))return 'card-counter';
+  if(r<=0.9&&ok('card-accept'))return 'card-accept';
+  return 'hold';
+}
+function decideShop(s){
+  const ids=Object.fromEntries(s.choices.map(c=>[c.id,c]));
+  const ok=id=>ids[id]&&!ids[id].dis;
+  for(const id of ['lot-all','lot-pair','buyout-all','buyout-half','auction-send','fake-buy','future-buy'])if(ok(id))return id;
+  return ids.hold?'hold':null;
+}
+
+async function main(){
+  const ctx=await launch(!arg('headed',false),PROFILE);
+  const page=ctx.pages()[0]||await ctx.newPage();
+  const frame=()=>page.frames().find(f=>f.url().includes('/campaign/index.html'));
+  const snap=async()=>{try{return await frame().evaluate(SNAP);}catch{return null;}};
+  const click=async(sel,opt={})=>{try{await frame().locator(sel).first().click({timeout:5000,...opt});return true;}catch(e){if(DEBUG)log('click fail',sel,e.message.split('\n')[0]);return false;}};
+  const shot=async n=>{try{await page.screenshot({path:`shots/${n}.png`});}catch{}};
+  fs.mkdirSync('shots',{recursive:true});
+  const apiErrors=[];
+  page.on('response',r=>{if(r.url().includes('/api/campaign/run')){if(r.status()>=400){apiErrors.push(r.status());log('API',r.status());r.text().then(t=>log('API body',t.slice(0,200))).catch(()=>{});}}});
+  page.on('requestfailed',r=>{if(r.url().includes('/api/'))log('REQFAIL',r.url().slice(-30),r.failure()?.errorText);});
+  page.on('console',m=>{if(DEBUG&&m.type()==='error')log('console.error',m.text().slice(0,150));});
+  let stopAll=false,finishSeen=false;
+  page.on('request',r=>{if(r.method()==='POST'&&r.url().includes('/api/campaign/run')&&(r.postData()||'').includes('"finish"'))finishSeen=r;});
+  for(let run=1;run<=RUNS&&!stopAll;run++){
+    if(fs.existsSync('STOP')){log('STOP file present; exiting');break;}
+    await page.goto(URL,{waitUntil:'domcontentloaded'});
+    await sleep(4000);
+    // --- start a run if we are on the landing page / opening hand
+    let s=await snap();
+    const body=async()=>frame().evaluate(()=>document.body.innerText).catch(()=>'');
+    if(s&&s.left==null){
+      if((await body()).includes('打開我的卡店'))await click('text=打開我的卡店');
+      await sleep(2000);
+      // choose a cheap starting hand: reroll with 換一批卡 until stock value <= HAND_MAX
+      for(let i=0;i<15;i++){
+        const t=await body();const v=money((t.match(/存貨總值\s*\$[\d,.]+/)||[])[0]);
+        if(v==null||v<=HAND_MAX)break;
+        log('reroll hand, stock',v);await click('button:has-text("換一批卡")');await sleep(900);
+      }
+      const t=await body();log('hand stock',money((t.match(/存貨總值\s*\$[\d,.]+/)||[])[0]));
+      await click('button:has-text("用這些卡開店")');
+      await sleep(3000);
+      const t2=await body();
+      if(/上限|limit/i.test(t2)||apiErrors.includes(429)){log('START LIMIT HIT');fs.appendFileSync(CSV,`${new Date().toISOString()},${WORKER||0}.${run},,,,,start-limit\n`);fs.writeFileSync('STOP','start limit');stopAll=true;break;}
+    }
+    for(let k=0;k<40;k++){s=await snap();if(s?.left!=null)break;await sleep(500);}
+    if(s?.left==null){log('no run state after start; abort');await shot('nostart');fs.appendFileSync(CSV,`${new Date().toISOString()},${WORKER?WORKER+'.':''}${run},,,,,no-run-state\n`);break;}
+    // speed
+    try{await frame().locator('details.cc-clock-settings summary').first().click({timeout:3000});}catch{}
+    try{await frame().locator('#time-speed').selectOption(SPEED,{timeout:3000});log('speed',SPEED);}catch(e){log('speed select failed',e.message.split('\n')[0]);}
+    // --- play loop
+    const ev={};let lastSig='',lastProg=Date.now(),reloads=0,reloadsInRow=0,lastLeftLog=null,last=Date.now(),lastLeft=null,unk=0,done=false,idle=0;
+    while(!done){
+      await sleep(250);
+      s=await snap();
+      if(!s){await sleep(1000);continue;}
+      if(s.ended){await sleep(1500);done=true;break;}
+      const psig=JSON.stringify([s.left,s.choices.map(x=>x.id+x.dis),s.offerProp,s.dlgTitle,s.talkNext]);
+      if(psig!==lastSig){lastSig=psig;lastProg=Date.now();reloadsInRow=0;}
+      else if(Date.now()-lastProg>20000&&!(s.left===0)){
+        if(++reloads>40||++reloadsInRow>4){log('STALL unrecoverable at left',s.left);await shot('stall');fs.appendFileSync(CSV,`${new Date().toISOString()},${WORKER?WORKER+'.':''}${run},,,,,stall@${DAYS-s.left}\n`);stopAll=true;break;}
+        log('no progress 20s -> reload (resume from server) at D'+(DAYS-s.left),'reload#'+reloads);
+        await page.reload({waitUntil:'domcontentloaded'});await sleep(4000);
+        try{await frame().locator('details.cc-clock-settings summary').first().click({timeout:3000});await frame().locator('#time-speed').selectOption(SPEED,{timeout:3000});}catch{}
+        lastProg=Date.now();continue;
+      }
+      if(s.choices.length){
+        idle=0;
+        const isDeal=s.offerProp!=null&&s.panel;
+        const st={};
+        const c=isDeal?decideDeal(s,st):decideShop(s);
+        const key=(isDeal?'deal-'+(st.kind||'?'):'shop-'+s.choices.map(x=>x.id).join('/'))+'→'+c;
+        if(!c){if(unk++%20===0){log('UNKNOWN choices',JSON.stringify(s.choices),s.dlgTitle);await shot('unknown'+Date.now());}continue;}
+        ev[key]=(ev[key]||0)+1;
+        if(DEBUG||ev[key]==1)log(`D${DAYS-s.left}`,key,isDeal?`price ${s.offerProp} face ${s.face?.slice(-8)} ${s.speaker}`:'');
+        const sig=JSON.stringify([s.choices.map(x=>x.id+x.dis),s.offerProp,s.dlgTitle]);
+        await click(`[data-choice="${c}"],[data-customer-reply="${c}"]`);
+        for(let k=0;k<16;k++){await sleep(250);const n=await snap();if(!n||JSON.stringify([n.choices.map(x=>x.id+x.dis),n.offerProp,n.dlgTitle])!==sig)break;}
+        continue;
+      }
+      unk=0;
+      if(s.talkNext){await click('[data-talk-next]');await sleep(150);continue;}
+      // run finished?
+      const t=await body();
+      if(s.left===0||/最終資產|結業結算|本局結束|Final/.test(t)&&s.left<=1){
+        await sleep(2500);done=true;break;
+      }
+      // other overlay buttons (result dialogs etc.)
+      if(s.dlgTitle||s.dlgText){
+        const b=s.btns.find(x=>/^(|data-action)?\|?(知道了|好|繼續|確定|關閉|OK|Continue|Close|Got it)/.test(x.split('|')[1]||''));
+        log('dialog',s.dlgTitle,'|',s.dlgText?.slice(0,120),'| btns',s.btns.slice(0,8).join(';'));
+        await shot('dlg'+Date.now());
+        await sleep(1500);
+      }
+      // keep the clock running
+      if(s.playOn&&!s.playOn.dis&&s.playOn.pressed==='false'){await click('[data-action=play]');await sleep(300);}
+      else if(s.resume){await click('.shop-resume');}
+      if(s.left!==lastLeft){lastLeft=s.left;last=Date.now();if(Math.floor((DAYS-s.left)/100)!==Math.floor((DAYS-(lastLeftLog??DAYS))/100)||lastLeftLog==null){lastLeftLog=s.left;log(TAG+'day',DAYS-s.left);}}
+      if(false){log('STALL >120s at left',s.left,s.btns.join(';'));await shot('stall');fs.appendFileSync(CSV,`${new Date().toISOString()},${WORKER?WORKER+'.':''}${run},,,,,stall@${DAYS-s.left}\n`);stopAll=true;break;}
+    }
+    if(!done)break;
+    // --- result
+    await shot('end'+run);
+    const t=await body();
+    fs.writeFileSync(`shots/end${run}.txt`,t);
+    log('END screen text:',t.replace(/\s+/g,' ').slice(0,600));
+    const m=(re)=>{const x=t.match(re);return x?money(x[0]):null;};
+    const profit=m(/累計盈虧\s*[+\-−]?\$[\d,.]+/);const net=m(/資產淨值\s*\$[\d,.]+/);
+    const neg=/累計盈虧\s*[-−]/.test(t);
+    let saved=false;if(finishSeen){try{const rs=await finishSeen.response();saved=!!rs&&rs.ok();}catch{}}
+    finishSeen=false;
+    const warn=/不會計分/.test(t);if(warn)saved=false;
+    fs.appendFileSync(CSV,`${new Date().toISOString()},${WORKER?WORKER+'.':''}${run},${profit==null?'':(neg?-profit:profit)},${net??''},${saved},${JSON.stringify(ev).replace(/,/g,';')},\n`);
+    log('RUN',run,'profit',profit,'net',net,'saved?',saved);
+    // go back to start screen for next run: handled by page.goto at loop head + UI buttons
+  }
+  await ctx.close();
+}
+async function parallel(){
+  const {spawn,execSync}=await import('child_process');
+  try{fs.unlinkSync('STOP');}catch{}
+  const per=Math.ceil(RUNS/PAR);const procs=[];
+  for(let i=1;i<=PAR;i++){
+    const prof=`/home/box/chrome-profile/bot-w${i}`;
+    if(!fs.existsSync(prof)){execSync(`cp -a /home/box/chrome-profile/bot-profile ${prof}`);}
+    const args=['bot.mjs','--worker',String(i),'--profile',prof,'--runs',String(per),'--speed',SPEED,'--csv',CSV,'--hand-max',String(HAND_MAX)];
+    if(DEBUG)args.push('--debug');
+    const c=spawn('node',args,{env:{...process.env,WTAG:String(i)},stdio:'inherit'});
+    procs.push(new Promise(r=>c.on('exit',r)));
+    await sleep(6000); // stagger starts
+  }
+  await Promise.all(procs);
+}
+(PAR>1&&!WORKER?parallel():main()).catch(e=>{console.error(e);process.exit(1);});
