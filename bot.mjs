@@ -11,6 +11,9 @@ const log=(...a)=>console.log(TAG,new Date().toLocaleTimeString('en-GB',{timeZon
 if(!fs.existsSync(CSV))fs.writeFileSync(CSV,'ts,run,profit,net_worth,saved,events,note\n');
 // regulars' counter-accept chance (face c1..c4 = student, collector, dealer, old collector)
 const ACC={buy:[.1,.65,.3,.4],sell:[.75,.15,.05,.5]};
+// strategy knobs (CLI): --buy-max 0.9 (accept seller ask <= x*ref), --sell-min 1.0 (accept collector offer >= x*ref),
+// --counter buy|sell|both|none, --late N (from day N accept deals within --late-band of ref), --future 1|0, --hand-min X (reroll until stock >= X), --tag name (CSV note)
+const BUY_MAX=+arg('buy-max',0.9),SELL_MIN=+arg('sell-min',1.0),COUNTER=String(arg('counter','both')),LATE=+arg('late',0),LATE_BAND=+arg('late-band',0.05),FUTURE=String(arg('future','1'))!=='0',HAND_MIN=+arg('hand-min',0),STRAT=String(arg('tag','base'));
 const money=s=>{const m=String(s||'').match(/\$([\d,]+(?:\.\d+)?)/);return m?+m[1].replace(/,/g,''):null;};
 
 // Read-only DOM snapshot of the game frame.
@@ -53,26 +56,30 @@ function decideDeal(s,st){
   if(price==null||ref==null||!ids['card-accept']&&!ids['hold'])return null;
   const r=price/ref,fresh=!!ids['card-counter'];
   if(s.choices.some(c=>c.first)&&ok('card-accept')){st.kind='first';return 'card-accept';} // day-0 customer: always accept
+  const day=s.left==null?0:DAYS-s.left;
+  const late=LATE>0&&day>=LATE;
   if(s.selling===false){ // customer buys our card (we sell)
     st.kind='sell';
-    if(!fresh)return ok('card-accept')&&r>=1.0?'card-accept':'hold';
-    const p=ACC.buy[face]??0;
-    if(r<1.0)return (p>=.5&&ok('card-counter'))?'card-counter':'hold'; // only haggle when likely
-    if(p>=.5&&ok('card-counter'))return 'card-counter';
+    const mn=late?Math.min(SELL_MIN,1-LATE_BAND):SELL_MIN;
+    if(!fresh)return ok('card-accept')&&r>=Math.min(1.0,mn)?'card-accept':'hold';
+    const p=ACC.buy[face]??0,cb=(COUNTER==='both'||COUNTER==='sell')&&!late;
+    if(r<mn)return (cb&&p>=.5&&ok('card-counter'))?'card-counter':'hold'; // only haggle when likely
+    if(cb&&p>=.5&&ok('card-counter'))return 'card-counter';
     return ok('card-accept')?'card-accept':'hold';
   }
   // customer sells to us
   st.kind='buy';
-  if(!fresh)return ok('card-accept')&&r<=1.0?'card-accept':'hold'; // agreed/final price
+  const mx=late?Math.max(BUY_MAX,1+LATE_BAND):BUY_MAX;
+  if(!fresh)return ok('card-accept')&&r<=Math.max(1.0,mx)?'card-accept':'hold'; // agreed/final price
   const p=ACC.sell[face]??0;
-  if(p>=.5&&r<=1.0&&ok('card-counter'))return 'card-counter';
-  if(r<=0.9&&ok('card-accept'))return 'card-accept';
+  if((COUNTER==='both'||COUNTER==='buy')&&!late&&p>=.5&&r<=1.0&&ok('card-counter'))return 'card-counter';
+  if(r<=mx&&ok('card-accept'))return 'card-accept';
   return 'hold';
 }
 function decideShop(s){
   const ids=Object.fromEntries(s.choices.map(c=>[c.id,c]));
   const ok=id=>ids[id]&&!ids[id].dis;
-  for(const id of ['lot-all','lot-pair','buyout-all','buyout-half','auction-send','fake-buy','future-buy'])if(ok(id))return id;
+  for(const id of ['lot-all','lot-pair','buyout-all','buyout-half','auction-send','fake-buy',...(FUTURE?['future-buy']:[])])if(ok(id))return id;
   return ids.hold?'hold':null;
 }
 
@@ -103,7 +110,7 @@ async function main(){
       // choose a cheap starting hand: reroll with 換一批卡 until stock value <= HAND_MAX
       for(let i=0;i<15;i++){
         const t=await body();const v=money((t.match(/存貨總值\s*\$[\d,.]+/)||[])[0]);
-        if(v==null||v<=HAND_MAX)break;
+        if(v==null||(HAND_MIN>0?v>=HAND_MIN:v<=HAND_MAX))break;
         log('reroll hand, stock',v);await click('button:has-text("換一批卡")');await sleep(900);
       }
       const t=await body();log('hand stock',money((t.match(/存貨總值\s*\$[\d,.]+/)||[])[0]));
@@ -157,9 +164,11 @@ async function main(){
       // other overlay buttons (result dialogs etc.)
       if(s.dlgTitle||s.dlgText){
         const b=s.btns.find(x=>/^(|data-action)?\|?(知道了|好|繼續|確定|關閉|OK|Continue|Close|Got it)/.test(x.split('|')[1]||''));
-        log('dialog',s.dlgTitle,'|',s.dlgText?.slice(0,120),'| btns',s.btns.slice(0,8).join(';'));
-        await shot('dlg'+Date.now());
-        await sleep(1500);
+        // result dialogs (future-person prophecy / auction result) block the clock until dismissed
+        let okd=await click('#shop-result-dialog[open] [data-cc-result-ok]');
+        if(!okd)okd=await click('dialog[open] button:text-is("知道了")');
+        if(!okd){log('dialog',s.dlgTitle,'|',s.dlgText?.slice(0,120),'| btns',s.btns.join(';'));await shot('dlg'+Date.now());await sleep(1500);}
+        else {await sleep(300);const n=await snap();if(n&&(n.dlgTitle||n.dlgText))log('DLG still open after click',okd,n.dlgTitle,'choices',JSON.stringify(n.choices),'talk',n.talkNext);}
       }
       // keep the clock running
       if(s.playOn&&!s.playOn.dis&&s.playOn.pressed==='false'){await click('[data-action=play]');await sleep(300);}
@@ -179,7 +188,7 @@ async function main(){
     let saved=false;if(finishSeen){try{const rs=await finishSeen.response();saved=!!rs&&rs.ok();}catch{}}
     finishSeen=false;
     const warn=/不會計分/.test(t);if(warn)saved=false;
-    fs.appendFileSync(CSV,`${new Date().toISOString()},${WORKER?WORKER+'.':''}${run},${profit==null?'':(neg?-profit:profit)},${net??''},${saved},${JSON.stringify(ev).replace(/,/g,';')},\n`);
+    fs.appendFileSync(CSV,`${new Date().toISOString()},${WORKER?WORKER+'.':''}${run},${profit==null?'':(neg?-profit:profit)},${net??''},${saved},${JSON.stringify(ev).replace(/,/g,';')},${STRAT},\n`);
     log('RUN',run,'profit',profit,'net',net,'saved?',saved);
     // go back to start screen for next run: handled by page.goto at loop head + UI buttons
   }
@@ -193,6 +202,7 @@ async function parallel(){
     const prof=`/home/box/chrome-profile/bot-w${i}`;
     if(!fs.existsSync(prof)){execSync(`cp -a /home/box/chrome-profile/bot-profile ${prof}`);}
     const args=['bot.mjs','--worker',String(i),'--profile',prof,'--runs',String(per),'--speed',SPEED,'--csv',CSV,'--hand-max',String(HAND_MAX)];
+    for(const k of ['buy-max','sell-min','counter','late','late-band','future','hand-min','tag'])if(A.includes('--'+k))args.push('--'+k,String(arg(k)));
     if(DEBUG)args.push('--debug');
     const c=spawn('node',args,{env:{...process.env,WTAG:String(i)},stdio:'inherit'});
     procs.push(new Promise(r=>c.on('exit',r)));
