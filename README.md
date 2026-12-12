@@ -1,19 +1,32 @@
 # card-shop-bot — 卡店求生錄 無頭 UI 自動玩家
 
+> **給 AI 的一句話：** 把這個 repo 連結貼給你的 AI 助手，說「照 AGENTS.md 幫我在雲電腦配置並開跑」。
+> AI 設定說明見 [AGENTS.md](AGENTS.md)（English, with 繁中摘要）。
+
+
 用真實網頁 UI 點擊遊玩「卡店求生錄 Card Shop Survival」（https://survival.vinciworld.xyz/campaign）。只點按鈕，速度用遊戲內的倍速選單；不直接打 API、不改 JS／計時器、不按分享／X 按鈕。
 
 ## 安裝
 
+需要 Node.js 18+ 與 Google Chrome（或 Chromium）。Linux／macOS 皆可。
+
 ```bash
-npm install
-# 需要本機安裝 Google Chrome（預設路徑 /opt/google/chrome/chrome）
+bash setup.sh      # 或 npm run setup：檢查 node、npm install、安裝瀏覽器依賴、建立 profile 目錄
 ```
 
 ## 登入
 
-使用已登入的 Chrome profile（`common.mjs` 的 `PROFILE`，預設 `/home/box/chrome-profile/bot-profile`），也可用 `--profile <路徑>` 指定。平行模式會從 bot-profile 複製出各 worker 的 profile（`bot-w1…N`）。
+```bash
+npm run login      # 或 node login.mjs：開一個有畫面的瀏覽器
+```
 
-`common.mjs` 內含本機用的 proxy 參數（`--proxy-server=...`），其他環境請依需求移除或修改。
+請**使用者自己**在打開的瀏覽器視窗登入遊戲，完成後關閉視窗或按 Enter。不要把密碼交給 AI。
+
+登入存在 Chrome profile：預設 `<repo>/profiles/bot-profile`，可用環境變數 `PROFILE_DIR`（或 `PROFILE`）更改，單次執行也可用 `--profile <路徑>` 指定。平行模式會從 bot-profile 複製出各 worker 的 profile（`PROFILE_DIR/bot-w1…N`）。登入過期就重新 `npm run login`，並刪掉 `bot-w*` 讓它重新複製。
+
+設定可用 `.env`（參考 `.env.example`）或環境變數：`PROFILE_DIR`、`PROFILE`、`CHROME_PATH`、`PROXY_SERVER`（未設＝不用 proxy）。
+
+原本這台雲電腦的設定方式：`PROFILE_DIR=/home/box/chrome-profile`、`PROXY_SERVER=http://127.0.0.1:8791`，行為與舊版相同。
 
 ## 執行
 
@@ -48,6 +61,12 @@ node bot.mjs --runs 1000 --parallel 10 --speed 60 --buy-max 1.05 --sell-min 1.08
 | `--late-band R` | 0.05 | 配合 `--late` 的放寬幅度 |
 | `--future 1\|0` | 1 | `0` ＝ 不跟未來人買 |
 | `--tag 名稱` | base | 寫入 runs.csv 最後一欄（note），用來標記策略 |
+
+## npm scripts
+
+- `npm run setup`：執行 `setup.sh`
+- `npm run login`：開啟瀏覽器讓使用者登入
+- `npm start`：以 hoard 推薦參數背景掛機（`--parallel 10`，請依記憶體調整，每局約 1 GB）
 
 ## 其他行為
 

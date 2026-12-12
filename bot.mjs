@@ -1,6 +1,6 @@
 // Headless UI-only bot for 卡店求生錄 / Card Shop Survival. Clicks real buttons only.
 // Usage: node bot.mjs [--runs N] [--speed 60] [--headed] [--csv runs.csv] [--hand-max 900] [--debug]
-import {launch} from './common.mjs';
+import {launch,PROFILE as BASE_PROFILE,workerProfile} from './common.mjs';
 import fs from 'fs';
 const A=process.argv.slice(2),arg=(k,d)=>{const i=A.indexOf('--'+k);return i<0?d:(A[i+1]&&!A[i+1].startsWith('--')?A[i+1]:true);};
 const WORKER=arg('worker',false),PAR=+arg('parallel',1),PROFILE=arg('profile',undefined),RUNS=+arg('runs',1),SPEED=String(arg('speed','60')),CSV=arg('csv','runs.csv'),HAND_MAX=+arg('hand-max',1100),DEBUG=!!arg('debug',false);
@@ -195,12 +195,12 @@ async function main(){
   await ctx.close();
 }
 async function parallel(){
-  const {spawn,execSync}=await import('child_process');
+  const {spawn}=await import('child_process');
   try{fs.unlinkSync('STOP');}catch{}
   const per=Math.ceil(RUNS/PAR);const procs=[];
   for(let i=1;i<=PAR;i++){
-    const prof=`/home/box/chrome-profile/bot-w${i}`;
-    if(!fs.existsSync(prof)){execSync(`cp -a /home/box/chrome-profile/bot-profile ${prof}`);}
+    const prof=workerProfile(i);
+    if(!fs.existsSync(prof)){if(!fs.existsSync(BASE_PROFILE)){console.error(`login profile not found: ${BASE_PROFILE} — run npm run login first`);process.exit(1);}fs.cpSync(BASE_PROFILE,prof,{recursive:true});}
     const args=['bot.mjs','--worker',String(i),'--profile',prof,'--runs',String(per),'--speed',SPEED,'--csv',CSV,'--hand-max',String(HAND_MAX)];
     for(const k of ['buy-max','sell-min','counter','late','late-band','future','hand-min','tag'])if(A.includes('--'+k))args.push('--'+k,String(arg(k)));
     if(DEBUG)args.push('--debug');

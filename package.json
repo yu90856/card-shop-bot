@@ -1,10 +1,13 @@
 {
   "name": "bot",
   "version": "1.0.0",
-  "description": "",
+  "description": "Headless UI-only bot for 卡店求生錄 Card Shop Survival. See AGENTS.md for AI setup.",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "setup": "bash setup.sh",
+    "login": "node login.mjs",
+    "start": "node bot.mjs --runs 1000 --parallel 10 --speed 60 --buy-max 1.05 --sell-min 1.08 --tag hoard",
+    "test": "node --check bot.mjs && node --check common.mjs && node --check login.mjs"
   },
   "keywords": [],
   "author": "",
