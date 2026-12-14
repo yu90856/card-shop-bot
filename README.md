@@ -85,3 +85,16 @@ node bot.mjs --runs 1000 --parallel 10 --speed 60 --buy-max 1.05 --sell-min 1.08
 | rich / nofuture | — | 較差 | — |
 
 各策略差距不大，仍在運氣範圍內。
+
+## v13 strategy, watchdog (added 2026-12-14)
+
+- `--v13 1`: customer-EV decisions (temper table per regular; counter step 12%), shop events: wholesale/buyout/auction-send/fake-buy/future-buy/fair-small, refuse staff/investor/loan/grading.
+- Other knobs: `--always-counter 1`, `--hand-big 1 [--hand-tries 15] [--hand-min 1500]`, `--fair-big 1`, `--abandon 200:2900,500:3300`.
+- Stalls (e.g. 409 desync) reset the run and continue; each run logs net/cash every 50 days to `checkpoints.csv`.
+- `watchdog.sh`: restarts the batch when no workers run or the log is idle >180s (e.g. after a VM pause). Single instance (flock); pause with `touch WATCH_OFF`. Env: `LOG`, `PAR`, `BOT_ARGS`.
+
+```bash
+setsid nohup ./watchdog.sh >/dev/null 2>&1 < /dev/null &
+# optional auto-revive from any new shell:
+echo '(pgrep -f card-shop-bot/watchdog.sh >/dev/null || setsid nohup /path/to/watchdog.sh >/dev/null 2>&1 < /dev/null &)' >> ~/.bashrc
+```

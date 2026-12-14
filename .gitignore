@@ -5,3 +5,6 @@ STOP
 profiles/
 .env
 shots/
+*.bak-*
+WATCH_OFF
+smoke.log
